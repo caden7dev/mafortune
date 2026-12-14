@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../services/auth_service.dart';
 import '../../services/transaction_service.dart';
 import '../../models/transaction_model.dart';
@@ -8,17 +9,15 @@ import '../../models/transaction_model.dart';
 // CHARTE GRAPHIQUE MA FORTUNE (Mobile)
 const Color terracotta = Color(0xFFD96B43);    // Vente / Action chaleureuse
 const Color brickRed = Color(0xFFB91C1C);      // Dépense / Alerte douce
-const Color textDark = Color(0xFF222222);      // Gris anthracite très foncé (lisibilité maximale)
+const Color textDark = Color(0xFF222222);      // Gris anthracite très foncé
 
 class SaisieRapideScreen extends StatefulWidget {
   final bool? isVenteInitial;
   const SaisieRapideScreen({super.key, this.isVenteInitial});
 
-  // Cache mémoire des produits : survit à la fermeture du formulaire
   static List<Map<String, dynamic>>? _produitsCache;
   static String? _produitsCacheUid;
 
-  // Appelé par le dashboard pour préparer le formulaire à l'avance
   static Future<void> prefetchProduits() async {
     final uid = AuthService().currentUser?.uid;
     if (uid == null) return;
@@ -53,10 +52,8 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
   String _mode = 'produits';
   String _montantStr = '0';
 
-  // Controller du champ montant (côté dépense), créé une seule fois
   final TextEditingController _montantController = TextEditingController();
 
-  // Catégories de dépenses (remplace la liste de produits côté dépense)
   final List<Map<String, String>> _categoriesDepense = [
     {'emoji': '🏠', 'label': 'Loyer'},
     {'emoji': '🚗', 'label': 'Transport'},
@@ -71,12 +68,10 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
   ];
   String? _categorieDepense;
 
-  // Description libre et moyen de paiement
   final TextEditingController _descriptionController = TextEditingController();
   final FocusNode _descriptionFocus = FocusNode();
   ModePaiement _modePaiementSelectionne = ModePaiement.especes;
 
-  // Quantité optionnelle (vente montant libre + dépense), 1 par défaut
   int _quantite = 1;
 
   final List<Map<String, dynamic>> _modesPaiement = [
@@ -103,7 +98,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     );
     _fadeController.forward();
 
-    // Produits déjà en mémoire : affichage immédiat, sans spinner
     final uid = _authService.currentUser?.uid;
     final cached = SaisieRapideScreen._produitsCacheUid == uid
         ? SaisieRapideScreen._produitsCache
@@ -126,7 +120,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     super.dispose();
   }
 
-  // Cache local Firestore d'abord (instantané), puis serveur en arrière-plan
   Future<void> _loadProduits() async {
     final user = _authService.currentUser;
     if (user == null) {
@@ -145,7 +138,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     final alreadyShown = SaisieRapideScreen._produitsCacheUid == user.uid &&
         SaisieRapideScreen._produitsCache != null;
 
-    // 1) Cache local Firestore : instantané
     if (!alreadyShown) {
       try {
         final snap = await query.get(const GetOptions(source: Source.cache));
@@ -162,7 +154,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
       } catch (_) {}
     }
 
-    // 2) Serveur en arrière-plan : met à jour la liste sans bloquer l'écran
     try {
       final snap = await query.get().timeout(const Duration(seconds: 5));
       final list = toList(snap);
@@ -245,11 +236,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     return idx >= 0 ? _panier[idx]['quantite'] as int : 0;
   }
 
-  void _modifierPrixPanier(int idx, double nouveauPrix) {
-    setState(() => _panier[idx]['prixUnit'] = nouveauPrix);
-  }
-
-  // Aligne le champ texte du montant sur _montantStr (sans toucher au build)
   void _syncMontantController() {
     final txt = _montantStr == '0' ? '' : _montantStr;
     if (_montantController.text != txt) {
@@ -305,16 +291,28 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     return result.replaceAll(RegExp(r'[^a-z0-9]+'), '_');
   }
 
-  /// Construit la description finale en ajoutant "× quantité" si > 1
   String _descriptionAvecQuantite(String base) {
     return _quantite > 1 ? '$base × $_quantite' : base;
   }
 
   Future<void> _valider() async {
-    final user = _authService.currentUser;
-    if (user == null) return;
+    String? uid = _authService.currentUser?.uid;
+    if (uid == null) {
+      final prefs = await SharedPreferences.getInstance();
+      uid = prefs.getString('last_connected_uid');
+    }
 
-    // ─── CÔTÉ DÉPENSE ───────────────────────────────────────────────────
+    if (uid == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Session expirée. Veuillez vous reconnecter.'),
+          backgroundColor: brickRed,
+        ));
+        Navigator.pop(context);
+      }
+      return;
+    }
+
     if (!_isVente) {
       if (_categorieDepense == null) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -342,7 +340,7 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
 
         final tx = TransactionModel(
           id: '',
-          commercantId: user.uid,
+          commercantId: uid,
           categorieId: _slugify(_categorieDepense!),
           montant: montantTotal,
           type: TypeTransaction.depense,
@@ -361,16 +359,29 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
         debugPrint('Erreur validation: $e');
         if (mounted) {
           setState(() => _isLoading = false);
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('❌ Erreur : $e'),
-            backgroundColor: brickRed,
-          ));
+          final errorMsg = e.toString().toLowerCase();
+          
+          // 🔥 GESTION PROPRE DE L'EXPIRATION DE SESSION
+          if (errorMsg.contains('session_expired') || errorMsg.contains('permission-denied')) {
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+              content: Text('⚠️ Session expirée. Veuillez vous reconnecter.'),
+              backgroundColor: brickRed,
+              duration: Duration(seconds: 2),
+            ));
+            Future.delayed(const Duration(seconds: 2), () {
+              if (mounted) Navigator.pushReplacementNamed(context, '/login');
+            });
+          } else {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('❌ Erreur : $e'),
+              backgroundColor: brickRed,
+            ));
+          }
         }
       }
       return;
     }
 
-    // ─── CÔTÉ VENTE ─────────────────────────────────────────────────────
     if (_mode == 'produits' && _panier.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
         content: Text('Sélectionne au moins un produit'),
@@ -408,7 +419,7 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
 
           final tx = TransactionModel(
             id: '',
-            commercantId: user.uid,
+            commercantId: uid,
             categorieId: 'ventes',
             montant: total > 0 ? total : prixUnit,
             type: TypeTransaction.recette,
@@ -431,7 +442,7 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
 
         final tx = TransactionModel(
           id: '',
-          commercantId: user.uid,
+          commercantId: uid,
           categorieId: 'ventes',
           montant: montantTotal,
           type: TypeTransaction.recette,
@@ -453,10 +464,24 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
       debugPrint('Erreur validation: $e');
       if (mounted) {
         setState(() => _isLoading = false);
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('❌ Erreur : $e'),
-          backgroundColor: brickRed,
-        ));
+        final errorMsg = e.toString().toLowerCase();
+        
+        // 🔥 GESTION PROPRE DE L'EXPIRATION DE SESSION
+        if (errorMsg.contains('session_expired') || errorMsg.contains('permission-denied')) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('⚠️ Session expirée. Veuillez vous reconnecter.'),
+            backgroundColor: brickRed,
+            duration: Duration(seconds: 2),
+          ));
+          Future.delayed(const Duration(seconds: 2), () {
+            if (mounted) Navigator.pushReplacementNamed(context, '/login');
+          });
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('❌ Erreur : $e'),
+            backgroundColor: brickRed,
+          ));
+        }
       }
     }
   }
@@ -475,161 +500,109 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     final couleur = _isVente ? terracotta : brickRed;
     final screenHeight = MediaQuery.of(context).size.height;
 
-    // Remonte toute la feuille de la hauteur du clavier quand il s'ouvre,
-    // pour que le champ actif (ex: description) ne soit plus caché.
-    return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
-      child: Container(
-        height: screenHeight * 0.95,
-        decoration: const BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-        ),
-        child: Column(
-          children: [
-            Container(
-              margin: const EdgeInsets.only(top: 12, bottom: 4),
-              width: 40, height: 4,
-              decoration: BoxDecoration(
-                color: Colors.grey[300],
-                borderRadius: BorderRadius.circular(2),
-              ),
+    // 🔥 CORRECTION UI : On retire AnimatedPadding qui causait des conflits de hauteur.
+    // On donne une hauteur fixe, et c'est le SingleChildScrollView à l'intérieur qui gère le clavier.
+    return Container(
+      height: screenHeight * 0.95,
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      child: Column(
+        children: [
+          Container(
+            margin: const EdgeInsets.only(top: 12, bottom: 4),
+            width: 40, height: 4,
+            decoration: BoxDecoration(
+              color: Colors.grey[300],
+              borderRadius: BorderRadius.circular(2),
             ),
-
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
+            child: Row(
+              children: [
+                const Text('Saisie simple', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: textDark)),
+                const Spacer(),
+                GestureDetector(
+                  onTap: () => Navigator.pop(context),
+                  child: Container(
+                    width: 32, height: 32,
+                    decoration: BoxDecoration(color: Colors.grey[100], shape: BoxShape.circle),
+                    child: const Icon(Icons.close, size: 18, color: textDark),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+            child: Row(
+              children: [
+                Expanded(child: _buildToggle('J\'ai VENDU', true, couleur)),
+                const SizedBox(width: 12),
+                Expanded(child: _buildToggle('J\'ai DÉPENSÉ', false, couleur)),
+              ],
+            ),
+          ),
+          if (_isVente && _produits.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
               child: Row(
                 children: [
-                  const Text('Saisie simple',
-                      style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          color: textDark)),
-                  const Spacer(),
-                  GestureDetector(
-                    onTap: () => Navigator.pop(context),
-                    child: Container(
-                      width: 32, height: 32,
-                      decoration: BoxDecoration(
-                          color: Colors.grey[100], shape: BoxShape.circle),
-                      child: const Icon(Icons.close, size: 18, color: textDark),
+                  Expanded(
+                    child: GestureDetector(
+                      onTap: () { _fadeController.reset(); setState(() => _mode = 'produits'); _fadeController.forward(); },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        decoration: BoxDecoration(
+                          color: _mode == 'produits' ? couleur.withOpacity(0.08) : Colors.grey[100],
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: _mode == 'produits' ? couleur : Colors.grey[300]!, width: 1.5),
+                        ),
+                        child: Center(
+                          child: Text('🛒 Mes produits', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: _mode == 'produits' ? couleur : Colors.grey[600])),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: GestureDetector(
+                      onTap: () { _fadeController.reset(); setState(() => _mode = 'montant_libre'); _fadeController.forward(); },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        decoration: BoxDecoration(
+                          color: _mode == 'montant_libre' ? couleur.withOpacity(0.08) : Colors.grey[100],
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: _mode == 'montant_libre' ? couleur : Colors.grey[300]!, width: 1.5),
+                        ),
+                        child: Center(
+                          child: Text('✏️ Montant libre', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: _mode == 'montant_libre' ? couleur : Colors.grey[600])),
+                        ),
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
-
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-              child: Row(
-                children: [
-                  Expanded(child: _buildToggle('J\'ai VENDU', true, couleur)),
-                  const SizedBox(width: 12),
-                  Expanded(child: _buildToggle('J\'ai DÉPENSÉ', false, couleur)),
-                ],
-              ),
-            ),
-
-            // Le toggle produits/montant libre ne s'affiche que côté VENTE
-            if (_isVente && _produits.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: GestureDetector(
-                        onTap: () {
-                          _fadeController.reset();
-                          setState(() => _mode = 'produits');
-                          _fadeController.forward();
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          decoration: BoxDecoration(
-                            color: _mode == 'produits'
-                                ? couleur.withOpacity(0.08)
-                                : Colors.grey[100],
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: _mode == 'produits'
-                                  ? couleur
-                                  : Colors.grey[300]!,
-                              width: 1.5,
-                            ),
-                          ),
-                          child: Center(
-                            child: Text(
-                              '🛒 Mes produits',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                                color: _mode == 'produits' ? couleur : Colors.grey[600],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: GestureDetector(
-                        onTap: () {
-                          _fadeController.reset();
-                          setState(() => _mode = 'montant_libre');
-                          _fadeController.forward();
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          decoration: BoxDecoration(
-                            color: _mode == 'montant_libre'
-                                ? couleur.withOpacity(0.08)
-                                : Colors.grey[100],
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: _mode == 'montant_libre'
-                                  ? couleur
-                                  : Colors.grey[300]!,
-                              width: 1.5,
-                            ),
-                          ),
-                          child: Center(
-                            child: Text(
-                              '✏️ Montant libre',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                                color: _mode == 'montant_libre' ? couleur : Colors.grey[600],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-            Expanded(
-              child: _isLoadingProduits
-                  ? const Center(child: CircularProgressIndicator(color: terracotta))
-                  : FadeTransition(
-                      opacity: _fadeAnim,
-                      child: !_isVente
-                          ? _buildModeDepense(couleur)
-                          : (_mode == 'produits'
-                              ? _buildModeProduits(couleur)
-                              : _buildModeMontantLibre(couleur)),
-                    ),
-            ),
-          ],
-        ),
+          Expanded(
+            child: _isLoadingProduits
+                ? const Center(child: CircularProgressIndicator(color: terracotta))
+                : FadeTransition(
+                    opacity: _fadeAnim,
+                    child: !_isVente
+                        ? _buildModeDepense(couleur)
+                        : (_mode == 'produits' ? _buildModeProduits(couleur) : _buildModeMontantLibre(couleur)),
+                  ),
+          ),
+        ],
       ),
     );
   }
 
-  // Sélecteur de quantité réutilisable (1 par défaut, optionnel)
   Widget _buildQuantiteSelector(Color couleur) {
     return Row(
       children: [
@@ -671,13 +644,13 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     );
   }
 
-  // Écran de saisie des dépenses (catégories + montant + quantité + description + paiement)
   Widget _buildModeDepense(Color couleur) {
+    final keyboardHeight = MediaQuery.of(context).viewInsets.bottom; // 🔥 CORRECTION CLAVIER
     final montantUnitaire = int.tryParse(_montantStr) ?? 0;
     final total = montantUnitaire * _quantite;
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+      padding: EdgeInsets.fromLTRB(20, 8, 20, keyboardHeight + 20), // 🔥 CORRECTION CLAVIER
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -723,9 +696,7 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               );
             }).toList(),
           ),
-
           const SizedBox(height: 20),
-
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -761,7 +732,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               onChanged: (val) => setState(() => _montantStr = val.isEmpty ? '0' : val),
             ),
           ),
-
           const SizedBox(height: 8),
           Row(
             children: [500, 1000, 2000, 5000, 10000].map((v) {
@@ -792,14 +762,9 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               );
             }).toList(),
           ),
-
           const SizedBox(height: 20),
-
-          // Quantité optionnelle
           _buildQuantiteSelector(couleur),
-
           const SizedBox(height: 20),
-
           const Text('Description (optionnel)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: textDark)),
           const SizedBox(height: 8),
           TextField(
@@ -818,20 +783,15 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: couleur, width: 2)),
             ),
           ),
-
           const SizedBox(height: 20),
-
           _buildModePaiementSelector(couleur),
-
           const SizedBox(height: 20),
-
           _buildBoutonValider(couleur, label: '✅  VALIDER'),
         ],
       ),
     );
   }
 
-  // Sélecteur de moyen de paiement réutilisable
   Widget _buildModePaiementSelector(Color couleur) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -886,7 +846,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
   Widget _buildModeProduits(Color couleur) {
     return Column(
       children: [
-        // ─── LISTE VERTICALE DES PRODUITS (Prend toute la place) ──────────
         Expanded(
           child: ListView.separated(
             padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
@@ -898,7 +857,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               final hasQte = qte > 0;
 
               return GestureDetector(
-                // Taper sur un produit déjà sélectionné le retire
                 onTap: () => _toggleProduit(p),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 150),
@@ -920,7 +878,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
                   ),
                   child: Row(
                     children: [
-                      // Emoji dans un cercle
                       Container(
                         width: 44,
                         height: 44,
@@ -932,10 +889,7 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
                           child: Text(p['emoji'] ?? '📦', style: const TextStyle(fontSize: 22)),
                         ),
                       ),
-
                       const SizedBox(width: 14),
-
-                      // Nom + Prix
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -962,8 +916,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
                           ],
                         ),
                       ),
-
-                      // Boutons + et -
                       if (hasQte)
                         Row(
                           mainAxisSize: MainAxisSize.min,
@@ -1006,7 +958,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
                           ],
                         )
                       else
-                        // Si pas dans le panier : bouton + simple
                         Container(
                           width: 40,
                           height: 40,
@@ -1023,8 +974,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
             },
           ),
         ),
-
-        // ─── PANIER FIXE EN BAS (Ne cache plus les produits) ─────────────
         if (_panier.isNotEmpty)
           GestureDetector(
             onTap: _afficherDetailPanier,
@@ -1083,8 +1032,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               ),
             ),
           ),
-
-        // ─── MOYENS DE PAIEMENT ET VALIDATION ────────────────────────────
         Container(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
           decoration: BoxDecoration(
@@ -1106,7 +1053,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
     );
   }
 
-  // Afficher le détail du panier dans un bottom sheet
   void _afficherDetailPanier() {
     showModalBottomSheet(
       context: context,
@@ -1204,15 +1150,17 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
 
   Widget _buildModeMontantLibre(Color couleur) {
     final bool isVente = _isVente;
-
     final Color frameBg = isVente ? const Color(0xFFF8F9FA) : couleur.withOpacity(0.08);
     final Color frameBorder = isVente ? Colors.grey.shade300 : couleur.withOpacity(0.2);
     final Color shortcutBorder = isVente ? Colors.grey.shade300 : couleur.withOpacity(0.3);
 
     final montantUnitaire = int.tryParse(_montantStr) ?? 0;
     final total = montantUnitaire * _quantite;
+    
+    final keyboardHeight = MediaQuery.of(context).viewInsets.bottom; // 🔥 CORRECTION CLAVIER
 
     return SingleChildScrollView(
+      padding: EdgeInsets.only(bottom: keyboardHeight + 20), // 🔥 CORRECTION CLAVIER
       child: Column(
         children: [
           Container(
@@ -1259,7 +1207,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               ],
             ),
           ),
-
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: Row(
@@ -1295,9 +1242,7 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               }).toList(),
             ),
           ),
-
           const SizedBox(height: 12),
-
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: Column(
@@ -1312,15 +1257,12 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               ],
             ),
           ),
-
           const SizedBox(height: 16),
-
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Quantité optionnelle
                 _buildQuantiteSelector(couleur),
                 const SizedBox(height: 16),
                 const Text('Description (optionnel)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: textDark)),
@@ -1345,9 +1287,7 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
               ],
             ),
           ),
-
           const SizedBox(height: 16),
-
           _buildBoutonValider(couleur, label: '✅  VALIDER'),
         ],
       ),
@@ -1364,7 +1304,6 @@ class _SaisieRapideScreenState extends State<SaisieRapideScreen>
           _isVente = isVente;
           _panier.clear();
           _montantStr = '0';
-          // Réinitialise les champs spécifiques pour éviter toute fuite d'état entre vente/dépense
           _categorieDepense = null;
           _descriptionController.clear();
           _modePaiementSelectionne = ModePaiement.especes;

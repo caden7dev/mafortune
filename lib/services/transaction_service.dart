@@ -1,13 +1,10 @@
-import 'dart:async'; // ✅ AJOUTÉ POUR LE STREAM
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart'; // ✅ AJOUTÉ POUR FirebaseAuth
 import 'package:flutter/foundation.dart';
 import '../models/transaction_model.dart';
 
 class TransactionService {
-  // ✅ SINGLETON : indispensable pour que le stream soit partagé entre TOUS
-  // les écrans (Dashboard, SaisieRapide, Bilans, Rapports...). Sans ça,
-  // chaque écran avait sa propre instance avec son propre stream isolé —
-  // notifyListeners() d'un écran n'atteignait jamais les autres.
   static final TransactionService _instance = TransactionService._internal();
   factory TransactionService() => _instance;
   TransactionService._internal();
@@ -18,7 +15,9 @@ class TransactionService {
   Stream<void> get transactionUpdatedStream => _transactionUpdatedController.stream;
 
   void notifyListeners() {
-    _transactionUpdatedController.add(null);
+    if (!_transactionUpdatedController.isClosed) {
+      _transactionUpdatedController.add(null);
+    }
   }
 
   // ─── CACHE MÉMOIRE ───────────────────────────────────────────────────────────
@@ -42,23 +41,18 @@ class TransactionService {
     _cacheTimestamps.removeWhere((key, _) => key.contains(commercantId));
   }
 
-  // ─── RECALCUL DU SOLDE (Pour garantir la cohérence) ─────────────────────
+  // ─── RECALCUL DU SOLDE (Pour garantir la cohérence en cas de doute) ─────────
   Future<double> recalculerSolde(String commercantId) async {
     try {
-      final transactions = await getTransactionsByCommercant(
-        commercantId,
-        forceRefresh: true,
-      );
-
+      final transactions = await getTransactionsByCommercant(commercantId, forceRefresh: true);
       double solde = 0;
       for (var t in transactions) {
         solde += t.impactSolde; 
       }
 
-      _db.collection('utilisateurs').doc(commercantId).update({
+      // Mise à jour atomique du solde
+      await _db.collection('utilisateurs').doc(commercantId).update({
         'soldeActuel': solde,
-      }).catchError((e) {
-        debugPrint('⚠️ Écriture solde en attente de sync réseau: $e');
       });
 
       return solde;
@@ -68,26 +62,34 @@ class TransactionService {
     }
   }
 
-  // ─── ADD TRANSACTION ─────────────────────────────────────────────────────────
+  // ─── ADD TRANSACTION (CORRIGÉ AVEC AWAIT ET TRANSACTION) ─────────────────────
   Future<TransactionModel> addTransaction(TransactionModel transaction) async {
     try {
+      // 🔥 VÉRIFICATION CRUCIALE : On ne peut PAS écrire sans session Firebase active
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception("SESSION_EXPIRED");
+      }
+
       final docRef = _db.collection('transactions').doc();
       final transactionEnregistree = transaction.copyWith(
         id: docRef.id,
         dateModification: DateTime.now(),
       );
 
-      docRef.set(transactionEnregistree.toFirestore()).catchError((e) {
-        debugPrint('⚠️ Écriture transaction en attente de sync réseau: $e');
+      // On attend que l'écriture soit terminée
+      await docRef.set(transactionEnregistree.toFirestore());
+
+      // Mise à jour atomique du solde
+      await _db.runTransaction((firestoreTransaction) async {
+        final userRef = _db.collection('utilisateurs').doc(transactionEnregistree.commercantId);
+        firestoreTransaction.update(userRef, {
+          'soldeActuel': FieldValue.increment(transactionEnregistree.impactSolde),
+        });
       });
 
       invalidateCache(transactionEnregistree.commercantId);
-      notifyListeners(); // ✅ CRUCIAL : Prévenir les écrans qu'il y a une nouvelle transaction
-
-      _updateCommercantSolde(
-        transactionEnregistree.commercantId,
-        transactionEnregistree.impactSolde,
-      );
+      notifyListeners();
 
       return transactionEnregistree;
     } catch (e) {
@@ -96,7 +98,8 @@ class TransactionService {
     }
   }
 
-   Future<List<TransactionModel>> getTransactionsByCommercant(
+  // ─── GET TRANSACTIONS ────────────────────────────────────────────────────────
+  Future<List<TransactionModel>> getTransactionsByCommercant(
     String commercantId, {
     int? limit,
     bool forceRefresh = false,
@@ -108,12 +111,10 @@ class TransactionService {
     List<TransactionModel> cut(List<TransactionModel> l) =>
         (limit != null && limit < l.length) ? l.sublist(0, limit) : l;
 
-    // 1) Cache mémoire (2 minutes)
     if (!forceRefresh && _isCacheValid(cacheKey) && _cache.containsKey(cacheKey)) {
       return cut(_cache[cacheKey]!);
     }
 
-    // 2) Cache local Firestore (instantané), puis rafraîchissement en arrière-plan
     if (!forceRefresh) {
       try {
         final snap = await _db
@@ -129,7 +130,6 @@ class TransactionService {
       } catch (_) {}
     }
 
-    // 3) Serveur avec délai maximum de 8 s, sinon cache
     try {
       QuerySnapshot<Map<String, dynamic>> snapshot;
       try {
@@ -161,7 +161,6 @@ class TransactionService {
     return list;
   }
 
-  // Rafraîchit silencieusement depuis le serveur, sans bloquer l'affichage
   final Set<String> _refreshing = {};
 
   Future<void> _refreshFromServer(String commercantId, String cacheKey, int previousCount) async {
@@ -173,7 +172,6 @@ class TransactionService {
           .get(const GetOptions(source: Source.server))
           .timeout(const Duration(seconds: 15));
 
-      // Le cache a été invalidé entre-temps (nouvelle saisie) : on ne l'écrase pas
       if (!_cache.containsKey(cacheKey)) return;
 
       final fresh = _toSortedList(snap);
@@ -185,6 +183,7 @@ class TransactionService {
       _refreshing.remove(cacheKey);
     }
   }
+
   // ─── GET QUICK STATS (Jour) ──────────────────────────────────────────────────
   Future<Map<String, dynamic>> getQuickStats(
     String commercantId, {
@@ -200,15 +199,15 @@ class TransactionService {
         snapshot = await _db
             .collection('transactions')
             .where('commercantId', isEqualTo: commercantId)
-            .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
-            .where('date', isLessThanOrEqualTo: Timestamp.fromDate(endOfDay))
+            .where('dateCreation', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
+            .where('dateCreation', isLessThanOrEqualTo: Timestamp.fromDate(endOfDay))
             .get(const GetOptions(source: Source.serverAndCache));
       } catch (_) {
         snapshot = await _db
             .collection('transactions')
             .where('commercantId', isEqualTo: commercantId)
-            .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
-            .where('date', isLessThanOrEqualTo: Timestamp.fromDate(endOfDay))
+            .where('dateCreation', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
+            .where('dateCreation', isLessThanOrEqualTo: Timestamp.fromDate(endOfDay))
             .get(const GetOptions(source: Source.cache));
       }
 
@@ -217,7 +216,9 @@ class TransactionService {
 
       for (final doc in snapshot.docs) {
         final t = TransactionModel.fromFirestore(doc);
-        if (t.estRecette) {
+        bool isRecette = (t.estRecette == true) || (t.type.toString().toLowerCase().contains('recette'));
+        
+        if (isRecette) {
           todayIncome += t.montant;
         } else {
           todayExpense += t.montant;
@@ -248,9 +249,9 @@ class TransactionService {
       final snapshot = await _db
           .collection('transactions')
           .where('commercantId', isEqualTo: commercantId)
-          .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(debut))
-          .where('date', isLessThanOrEqualTo: Timestamp.fromDate(fin))
-          .orderBy('date', descending: true)
+          .where('dateCreation', isGreaterThanOrEqualTo: Timestamp.fromDate(debut))
+          .where('dateCreation', isLessThanOrEqualTo: Timestamp.fromDate(fin))
+          .orderBy('dateCreation', descending: true)
           .get(const GetOptions(source: Source.serverAndCache));
 
       return snapshot.docs.map((doc) => TransactionModel.fromFirestore(doc)).toList();
@@ -260,8 +261,8 @@ class TransactionService {
       final debut = DateTime(dateDebut.year, dateDebut.month, dateDebut.day, 0, 0, 0);
       final fin = DateTime(dateFin.year, dateFin.month, dateFin.day, 23, 59, 59);
 
-      return all.where((t) => !t.date.isBefore(debut) && !t.date.isAfter(fin)).toList()
-        ..sort((a, b) => b.date.compareTo(a.date));
+      return all.where((t) => !t.dateCreation.isBefore(debut) && !t.dateCreation.isAfter(fin)).toList()
+        ..sort((a, b) => b.dateCreation.compareTo(a.dateCreation));
     }
   }
 
@@ -282,7 +283,8 @@ class TransactionService {
       final depensesParCategorie = <String, double>{};
 
       for (final t in transactions) {
-        if (t.estRecette) {
+        bool isRecette = (t.estRecette == true) || (t.type.toString().toLowerCase().contains('recette'));
+        if (isRecette) {
           totalRecettes += t.montant;
           nombreRecettes++;
           recettesParCategorie[t.categorie] = (recettesParCategorie[t.categorie] ?? 0) + t.montant;
@@ -398,7 +400,7 @@ class TransactionService {
     }
   }
 
-  // ─── UPDATE TRANSACTION ──────────────────────────────────────────────────────
+  // ─── UPDATE TRANSACTION (CORRIGÉ AVEC AWAIT) ─────────────────────────────────
   Future<void> updateTransaction(TransactionModel transaction) async {
     try {
       final oldDoc = await _db.collection('transactions').doc(transaction.id).get();
@@ -406,22 +408,23 @@ class TransactionService {
 
       final old = TransactionModel.fromFirestore(oldDoc);
       final updatedTransaction = transaction.copyWith(dateModification: DateTime.now());
-
       final delta = updatedTransaction.impactSolde - old.impactSolde;
 
-      _db
-          .collection('transactions')
-          .doc(updatedTransaction.id)
-          .set(updatedTransaction.toFirestore(), SetOptions(merge: true))
-          .catchError((e) {
-        debugPrint('⚠️ Mise à jour transaction en attente de sync réseau: $e');
-      });
+      await _db.collection('transactions').doc(updatedTransaction.id).set(
+        updatedTransaction.toFirestore(), 
+        SetOptions(merge: true)
+      );
 
       invalidateCache(updatedTransaction.commercantId);
-      notifyListeners(); // ✅ CRUCIAL : Prévenir les écrans qu'une transaction a été modifiée
+      notifyListeners();
 
       if (delta != 0) {
-        _updateCommercantSolde(updatedTransaction.commercantId, delta);
+        await _db.runTransaction((firestoreTransaction) async {
+          final userRef = _db.collection('utilisateurs').doc(updatedTransaction.commercantId);
+          firestoreTransaction.update(userRef, {
+            'soldeActuel': FieldValue.increment(delta),
+          });
+        });
       }
     } catch (e) {
       debugPrint('Erreur updateTransaction: $e');
@@ -429,7 +432,7 @@ class TransactionService {
     }
   }
 
-  // ─── DELETE TRANSACTION ──────────────────────────────────────────────────────
+  // ─── DELETE TRANSACTION (CORRIGÉ AVEC AWAIT) ─────────────────────────────────
   Future<void> deleteTransaction(String transactionId, String commercantId) async {
     try {
       final doc = await _db.collection('transactions').doc(transactionId).get();
@@ -437,28 +440,20 @@ class TransactionService {
 
       final transaction = TransactionModel.fromFirestore(doc);
 
-      _db.collection('transactions').doc(transactionId).delete().catchError((e) {
-        debugPrint('⚠️ Suppression transaction en attente de sync réseau: $e');
-      });
+      await _db.collection('transactions').doc(transactionId).delete();
 
       invalidateCache(commercantId);
-      notifyListeners(); // ✅ CRUCIAL : Prévenir les écrans qu'une transaction a été supprimée
+      notifyListeners();
 
-      _updateCommercantSolde(commercantId, -transaction.impactSolde);
+      await _db.runTransaction((firestoreTransaction) async {
+        final userRef = _db.collection('utilisateurs').doc(commercantId);
+        firestoreTransaction.update(userRef, {
+          'soldeActuel': FieldValue.increment(-transaction.impactSolde),
+        });
+      });
     } catch (e) {
       debugPrint('Erreur deleteTransaction: $e');
       rethrow;
     }
-  }
-
-  // ─── MISE À JOUR DU SOLDE ───────────────────────
-  void _updateCommercantSolde(String commercantId, double montant) {
-    if (montant == 0) return;
-
-    _db.collection('utilisateurs').doc(commercantId).update({
-      'soldeActuel': FieldValue.increment(montant),
-    }).catchError((e) {
-      debugPrint('⚠️ Échec mise à jour solde (sera sync au retour réseau): $e');
-    });
   }
 }

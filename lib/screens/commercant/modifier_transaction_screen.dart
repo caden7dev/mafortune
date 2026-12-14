@@ -5,7 +5,7 @@ import '../../models/transaction_model.dart';
 
 // 🎨 CHARTE GRAPHIQUE MA FORTUNE (Mobile)
 const Color terracotta = Color(0xFFD96B43);       // Vente / Action chaleureuse
-const Color brickRedSoft = Color(0xFFB91C1C);     // ✅ Dépense / Rouge brique lumineux (identique à Saisie Rapide)
+const Color brickRedSoft = Color(0xFFB91C1C);     // ✅ Dépense / Rouge brique lumineux
 const Color emeraldDark = Color(0xFF0B4F36);      // Vert Émeraude Sombre (Sécurité, Structure)
 const Color textDark = Color(0xFF222222);         // Gris anthracite très foncé (lisibilité)
 const Color neutralBg = Color(0xFFF8F9FA);        // Gris/beige neutre très doux
@@ -92,6 +92,7 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
     });
   }
 
+  // ✅ MÉTHODE CORRIGÉE POUR UNE FERMETURE PROPRE ET UN RAFRAÎCHISSEMENT DU DASHBOARD
   Future<void> _valider() async {
     if (_montant <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -119,11 +120,12 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
         dateModification: DateTime.now(),
       );
 
+      // 1. Sauvegarde dans Firestore
       await _transactionService.updateTransaction(transactionModifiee);
       HapticFeedback.heavyImpact();
 
+      // 2. Affichage du message de succès et fermeture propre
       if (mounted) {
-        Navigator.pop(context, transactionModifiee);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: const Row(
@@ -139,8 +141,17 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
             margin: const EdgeInsets.all(16),
           ),
         );
+        
+        // Petit délai pour que l'utilisateur voie le message vert avant que la page ne se ferme
+        await Future.delayed(const Duration(milliseconds: 600));
+        
+        if (mounted) {
+          // On renvoie 'true' au Dashboard pour qu'il sache qu'il doit se rafraîchir
+          Navigator.pop(context, true); 
+        }
       }
     } catch (e) {
+      // 3. En cas d'erreur, on arrête le chargement pour débloquer le bouton
       if (mounted) {
         setState(() => _isLoading = false);
         ScaffoldMessenger.of(context).showSnackBar(
@@ -177,11 +188,9 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
 
   @override
   Widget build(BuildContext context) {
-    // ✅ Détermination dynamique de la couleur selon le mode
     final couleur = _isVente ? terracotta : brickRedSoft;
     final screenHeight = MediaQuery.of(context).size.height;
 
-    // ✅ Logique conditionnelle pour les cadres (Neutre pour Vente, Coloré pour Dépense)
     final Color frameBg = _isVente ? neutralBg : couleur.withOpacity(0.08);
     final Color frameBorder = _isVente ? Colors.grey.shade300 : couleur.withOpacity(0.2);
     final Color shortcutBorder = _isVente ? Colors.grey.shade300 : couleur.withOpacity(0.3);
@@ -196,7 +205,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
         ),
         child: Column(
           children: [
-            // Handle
             Container(
               margin: const EdgeInsets.only(top: 12, bottom: 8),
               width: 40,
@@ -207,7 +215,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
               ),
             ),
 
-            // Header
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
               child: Row(
@@ -237,7 +244,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
               ),
             ),
 
-            // ✅ BANDEAU DE DATE : Fond pastel très léger, icônes Vert Émeraude Sombre
             Container(
               margin: const EdgeInsets.symmetric(horizontal: 20),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -280,7 +286,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
 
             const SizedBox(height: 16),
 
-            // ✅ SÉLECTEUR VENTE / DÉPENSE
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20),
               child: Row(
@@ -327,7 +332,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
                         duration: const Duration(milliseconds: 180),
                         padding: const EdgeInsets.symmetric(vertical: 14),
                         decoration: BoxDecoration(
-                          // ✅ Utilise maintenant brickRedSoft (0xFFB91C1C)
                           color: !_isVente ? brickRedSoft : Colors.grey[100],
                           borderRadius: BorderRadius.circular(14),
                         ),
@@ -355,7 +359,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
 
             const SizedBox(height: 16),
 
-            // ✅ AFFICHAGE MONTANT
             Container(
               margin: const EdgeInsets.symmetric(horizontal: 20),
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
@@ -396,7 +399,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
 
             const SizedBox(height: 12),
 
-            // ✅ TOUCHES RAPIDES
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20),
               child: Row(
@@ -436,7 +438,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
 
             const SizedBox(height: 12),
 
-            // Description
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20),
               child: TextField(
@@ -466,7 +467,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
 
             const SizedBox(height: 12),
 
-            // Numpad
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -484,7 +484,6 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
               ),
             ),
 
-            // ✅ BOUTON VALIDER
             Padding(
               padding: EdgeInsets.fromLTRB(
                 20, 8, 20,
@@ -496,7 +495,7 @@ class _ModifierTransactionSheetState extends State<ModifierTransactionSheet>
                 child: ElevatedButton(
                   onPressed: _isLoading ? null : _valider,
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: couleur, // ✅ Applique terracotta ou brickRedSoft (0xFFB91C1C)
+                    backgroundColor: couleur,
                     foregroundColor: Colors.white,
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(16),

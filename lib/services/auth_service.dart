@@ -3,6 +3,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart'; // ✅ AJOUTÉ POUR LA SAUVEGARDE LOCALE
+
 import '../models/utilisateur_model.dart';
 import 'local_auth_service.dart';
 
@@ -84,7 +86,6 @@ class AuthService {
     try {
       final cleanTel = telephone.replaceAll(RegExp(r'[^\d]'), '');
       
-      // On retrouve le document exactement comme dans la méthode précédente
       QuerySnapshot query = await _firestore.collection('utilisateurs')
           .where('telephone', isEqualTo: cleanTel).limit(1).get();
       
@@ -104,14 +105,13 @@ class AuthService {
 
       final docId = query.docs.first.id;
       
-      // Mise à jour du PIN dans Firestore
+      // ✅ Mise à jour des deux champs pour garantir la compatibilité avec LocalAuthService
       await _firestore.collection('utilisateurs').doc(docId).update({
         'codePin': newPin, 
+        'pin': newPin, // ✅ Ajouté pour la compatibilité
         'derniereSynchronisation': FieldValue.serverTimestamp(),
       });
 
-      // Si c'est l'utilisateur actuellement connecté, on invalide le cache 
-      // pour qu'il soit rechargé avec le nouveau PIN au prochain appel
       if (_cachedUserId == docId) {
         invalidateUserCache();
       }
@@ -156,11 +156,14 @@ class AuthService {
         googleLie: false,
       );
 
-      // ✅ CORRECTION : On force l'écriture du Timestamp serveur pour dateCreation
       await _firestore.collection('utilisateurs').doc(userCredential.user!.uid).set({
         ...utilisateur.toFirestore(),
         'dateCreation': FieldValue.serverTimestamp(),
       });
+
+      // ✅ SAUVEGARDE LOCALE DE L'UID POUR LE SPLASH SCREEN
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('last_connected_uid', utilisateur.id);
 
       _cachedUser = utilisateur;
       _cachedUserId = utilisateur.id;
@@ -198,6 +201,10 @@ class AuthService {
         await signOut();
         throw 'Votre compte a été désactivé par un administrateur.';
       }
+
+      // ✅ SAUVEGARDE LOCALE DE L'UID POUR LE SPLASH SCREEN
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('last_connected_uid', utilisateur.id);
 
       _cachedUser = utilisateur;
       _cachedUserId = utilisateur.id;
@@ -380,7 +387,6 @@ class AuthService {
           googleLie: true,
         );
 
-        // ✅ CORRECTION : On force l'écriture du Timestamp serveur pour dateCreation
         await docRef.set({
           ...utilisateur.toFirestore(),
           'dateCreation': FieldValue.serverTimestamp(),
@@ -391,6 +397,10 @@ class AuthService {
           'googlePhotoUrl': googleUser.photoUrl,
         });
       }
+
+      // ✅ SAUVEGARDE LOCALE DE L'UID POUR LE SPLASH SCREEN
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('last_connected_uid', utilisateur.id);
 
       _cachedUser = utilisateur;
       _cachedUserId = utilisateur.id;
@@ -503,12 +513,15 @@ class AuthService {
         googleLie: false,
       );
 
-      // ✅ CORRECTION : On force l'écriture du Timestamp serveur pour dateCreation
       await _firestore.collection('utilisateurs').doc(userCredential.user!.uid).set({
         ...utilisateur.toFirestore(),
         'dateCreation': FieldValue.serverTimestamp(),
       });
-      
+
+      // ✅ SAUVEGARDE LOCALE DE L'UID POUR LE SPLASH SCREEN
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('last_connected_uid', utilisateur.id);
+
       _cachedUser = utilisateur;
       _cachedUserId = utilisateur.id;
 
@@ -545,6 +558,10 @@ class AuthService {
         throw 'Votre compte a été désactivé par un administrateur.';
       }
 
+      // ✅ SAUVEGARDE LOCALE DE L'UID POUR LE SPLASH SCREEN
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('last_connected_uid', utilisateur.id);
+
       _cachedUser = utilisateur;
       _cachedUserId = utilisateur.id;
 
@@ -563,10 +580,16 @@ class AuthService {
   // ─── DÉCONNEXION ─────────────────────────────────────────────────────────
   Future<void> signOut() async {
     try {
+      debugPrintStack(label: '🚪 signOut appelé par');
       await _googleSignIn.signOut();
       await _auth.signOut();
       invalidateUserCache();
-      await _localAuth.clearPin();
+      
+      // ✅ EFFACEMENT COMPLET DE LA SESSION LOCALE (C'est ce qui permet de revoir la page Welcome/Login)
+      await _localAuth.clearActivity(); 
+      await _localAuth.clearPin(); 
+      
+      debugPrint('🗑️ [AuthService] Déconnexion complète et session locale effacée.');
     } catch (e) {
       debugPrint('Erreur lors de la déconnexion: $e');
       await _auth.signOut();
@@ -575,11 +598,55 @@ class AuthService {
   }
 
   // ─── GET PROFIL ───────────────────────────────────────────────────────────
+    // ─── GET PROFIL ───────────────────────────────────────────────────────────
+   // ─── GET PROFIL ───────────────────────────────────────────────────────────
   Future<UtilisateurModel?> getCurrentUserData({bool forceRefresh = false}) async {
     try {
-      final user = _auth.currentUser;
-      if (user == null) return null;
+      User? user = _auth.currentUser;
+      
+      // 1. On attend que Firebase restaure la session
+      if (user == null) {
+        debugPrint('⏳ [AuthService] currentUser est null, on attend la restauration Firebase (max 8s)...');
+        user = await _auth.authStateChanges().first.timeout(
+          const Duration(seconds: 8),
+          onTimeout: () {
+            debugPrint('⚠️ [AuthService] Timeout restauration Firebase.');
+            return _auth.currentUser;
+          },
+        );
+      }
 
+      // 🔥 2. FALLBACK ULTIME : Si Firebase est TOUJOURS null, on utilise l'UID local.
+      // Comme le PIN vient d'être vérifié avec succès, on fait confiance au stockage local.
+      if (user == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final localUid = prefs.getString('last_connected_uid');
+        
+        if (localUid != null && localUid.isNotEmpty) {
+          debugPrint('⚠️ [AuthService] Firebase toujours null, mais UID local trouvé ($localUid). Tentative de récupération directe...');
+          try {
+            final ref = _firestore.collection('utilisateurs').doc(localUid);
+            // On essaie d'abord le cache, puis le réseau
+            final doc = await ref.get(const GetOptions(source: Source.cache))
+                .catchError((_) => ref.get(const GetOptions(source: Source.server)));
+            
+            if (doc.exists) {
+              final utilisateur = UtilisateurModel.fromFirestore(doc);
+              _cachedUser = utilisateur;
+              _cachedUserId = localUid;
+              debugPrint('✅ [AuthService] Récupération réussie via UID local (Mode dégradé sécurisé) !');
+              return utilisateur;
+            }
+          } catch (e) {
+            debugPrint('❌ [AuthService] Échec de la récupération via UID local: $e');
+          }
+        }
+        
+        debugPrint('❌ [AuthService] Session réellement perdue (pas de Firebase, pas d\'UID local valide).');
+        return null;
+      }
+
+      // 3. Comportement normal si Firebase a répondu
       if (!forceRefresh && _cachedUser != null && _cachedUserId == user.uid) {
         return _cachedUser;
       }
@@ -602,20 +669,19 @@ class AuthService {
         }
       }
 
-      final snap = doc;
-      if (!snap.exists) return null;
+      if (doc == null || !doc.exists) return null;
 
-      final utilisateur = UtilisateurModel.fromFirestore(snap);
+      final utilisateur = UtilisateurModel.fromFirestore(doc);
       _cachedUser = utilisateur;
       _cachedUserId = user.uid;
 
       return utilisateur;
     } catch (e) {
+      debugPrint('❌ [AuthService] Erreur getCurrentUserData: $e');
       if (_cachedUser != null) return _cachedUser;
       return null;
     }
   }
-
   // ─── UPDATE PROFIL ────────────────────────────────────────────────────────
   Future<UtilisateurModel> updateUserProfile(UtilisateurModel user) async {
     try {

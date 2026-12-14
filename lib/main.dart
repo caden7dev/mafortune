@@ -4,7 +4,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:flutter_native_splash/flutter_native_splash.dart';
-import 'package:shared_preferences/shared_preferences.dart'; // ✅ AJOUTÉ pour sauvegarder l'heure
+import 'package:firebase_auth/firebase_auth.dart' hide AuthProvider;
 
 import 'firebase_options.dart';
 
@@ -46,13 +46,12 @@ import 'screens/admin/stats_screen.dart';
 import 'screens/admin/settings_screen.dart';
 import 'screens/admin/notifications_screen.dart';
 
-
 import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:firebase_analytics/firebase_analytics.dart';
 import 'dart:ui';
 import 'screens/commercant/messages_screen.dart';
-
 import 'package:supabase_flutter/supabase_flutter.dart';
+// ✅ Import du screenshot wrapper supprimé car on n'en a plus besoin
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
@@ -62,6 +61,11 @@ void main() async {
 
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   await initializeDateFormatting();
+
+  // 🔥 Écouteur de débogage pour voir l'état de Firebase en temps réel
+  FirebaseAuth.instance.authStateChanges().listen(
+    (u) => debugPrint('🔔 AUTH changé → ${u?.uid ?? "null"}'),
+  );
 
   await Supabase.initialize(
     url: 'https://atipntzkupciirorqvud.supabase.co',
@@ -79,7 +83,6 @@ void main() async {
     cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
   );
 
-  // ✅ INITIALISATION PROPRE DES NOTIFICATIONS
   await NotificationService.initialize();
 
   final networkService = NetworkService();
@@ -104,7 +107,7 @@ void main() async {
   BilanNotificationService.initialize();
 }
 
-// ✅ CHANGÉ : MyApp devient un StatefulWidget pour observer le cycle de vie de l'app
+// 🔥 MyApp DOIT être un StatefulWidget pour observer le cycle de vie de l'application
 class MyApp extends StatefulWidget {
   const MyApp({super.key});
 
@@ -116,24 +119,22 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    // On s'abonne aux changements d'état de l'application (premier plan / arrière-plan)
     WidgetsBinding.instance.addObserver(this);
   }
 
   @override
   void dispose() {
-    // On se désabonne proprement quand l'app est fermée
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
-  // ✅ C'est ici que la magie opère : on sauvegarde l'heure quand l'app est mise en arrière-plan
+  // 🔥 DÉTECTION DE LA FERMETURE / MINIMISATION DE L'APP
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) async {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
-      final prefs = await SharedPreferences.getInstance();
-      // On enregistre le timestamp actuel en millisecondes
-      await prefs.setInt('last_active_time', DateTime.now().millisecondsSinceEpoch);
+    // On marque l'app comme fermée quand elle quitte l'écran ou est tuée par l'OS
+    if (state == AppLifecycleState.detached || state == AppLifecycleState.hidden) {
+      await LocalAuthService.markAppClosed();
+      debugPrint('🔒 [MAIN] App quittée/fermée. Marqueur "wasClosed" activé.');
     }
   }
 
@@ -164,7 +165,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                 maxScaleFactor: 1.1,
               ),
             ),
-                      child: child!,
+            // ✅ CORRECTION : On affiche directement l'enfant sans le ScreenshotWrapper
+            child: child!, 
           ),
 
           home: const SplashScreen(),

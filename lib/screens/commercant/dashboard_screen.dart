@@ -20,7 +20,7 @@ import 'historique_screen.dart';
 import 'compte_en_suppression_screen.dart';
 import '../../services/bilan_notification_service.dart';
 import 'package:flutter/services.dart';
-import '../../services/notification_service.dart'; // ✅ Import du service
+import '../../services/notification_service.dart';
 
 // CHARTE GRAPHIQUE MA FORTUNE (Mobile)
 const Color emeraldDark = Color(0xFF0B4F36);
@@ -57,7 +57,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
   final Set<int> _openedTabs = {0};
   bool _tabsPreloaded = false;
 
-  // ✅ CORRECTION : On garde le vrai Stream Firestore, pas un Stream<int>
   Stream<QuerySnapshot<Map<String, dynamic>>>? _notifStream;
   Stream<QuerySnapshot>? _msgStream;
 
@@ -114,12 +113,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  // ✅ CORRECTION : Initialisation correcte des streams
   void _initStreams() {
     if (_currentUser == null || _notifStream != null) return;
-    
     _notifStream = NotificationService.streamBroadcast();
-    
     _msgStream = _db
         .collection('messages')
         .where('commercantId', isEqualTo: _currentUser!.id)
@@ -190,13 +186,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _loadMessagesPreview();
       if (!forceRefresh) _syncUserInBackground();
 
+      // 🔥 ZONE DE DÉBOGAGE ET DE RAFRAÎCHISSEMENT FORCÉ
       if (forceRefresh) {
+        debugPrint('🔄 [DASHBOARD] Début du recalcul du solde pour: ${user.id}');
         await _transactionService.recalculerSolde(user.id);
+        debugPrint('✅ [DASHBOARD] Recalcul terminé. Attente de la synchronisation Firestore...');
+        
+        // Petit délai pour s'assurer que Firestore a bien écrit la nouvelle valeur avant de la relire
+        await Future.delayed(const Duration(milliseconds: 600));
+        
         final refreshed = await _authService.getCurrentUserData(forceRefresh: true);
         if (!mounted) return;
+        
         if (refreshed != null) {
-          user = refreshed;
-          setState(() => _currentUser = refreshed);
+          debugPrint('💰 [DASHBOARD] NOUVEAU SOLDE REÇU DEPUIS FIRESTORE : ${refreshed.soldeActuel} FCFA');
+          setState(() {
+            _currentUser = refreshed;
+          });
+        } else {
+          debugPrint('❌ [DASHBOARD] Échec de la récupération des données fraîches.');
         }
       }
 
@@ -206,8 +214,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final now = DateTime.now();
       double income = 0, expense = 0;
       for (final t in all) {
-        if (t.date.year == now.year && t.date.month == now.month && t.date.day == now.day) {
-          if (t.estRecette) {
+                   // On utilise dateCreation qui est plus fiable que date pour "aujourd'hui"
+        if (t.dateCreation.year == now.year && t.dateCreation.month == now.month && t.dateCreation.day == now.day) {
+          // Vérification double pour être sûr à 100%
+          bool estUneRecette = (t.estRecette == true) || (t.type.toString().toLowerCase().contains('recette'));
+          
+          if (estUneRecette) {
             income += t.montant;
           } else {
             expense += t.montant;
@@ -231,7 +243,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         BilanNotificationService.launchedFromBilan = false;
       }
     } catch (e) {
-      debugPrint('Erreur chargement: $e');
+      debugPrint('❌ Erreur chargement Dashboard: $e');
       if (mounted) {
         setState(() {
           _isLoading = false;
@@ -351,7 +363,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
       backgroundColor: Colors.transparent,
       builder: (_) => ModifierTransactionSheet(transaction: transaction),
     );
-    if (result == true) await _loadData(forceRefresh: true);
+    
+    debugPrint('🔍 [DASHBOARD] RÉSULTAT REÇU DU SHEET DE MODIFICATION : $result');
+    
+    if (result == true) {
+      debugPrint('🔄 [DASHBOARD] Succès détecté ! On force le rafraîchissement complet...');
+      await _loadData(forceRefresh: true);
+    } else {
+      debugPrint('⚠️ [DASHBOARD] Modification annulée ou échouée, pas de rafraîchissement.');
+    }
   }
 
   Future<void> _supprimerTransaction(TransactionModel transaction) async {
@@ -533,12 +553,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
               elevation: 0,
               actions: [
                 if (currentIndex == 0)
-                  // ✅ CORRECTION MAJEURE : On écoute le vrai Stream Firestore
                   StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                     stream: _notifStream,
                     builder: (context, snapshot) {
                       int unreadCount = 0;
-                      // ✅ On calcule le nombre de non-lus ici, à partir du snapshot
                       if (snapshot.hasData && _currentUser != null) {
                         unreadCount = NotificationService.unreadCount(
                           snapshot.data!,
@@ -636,10 +654,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 globalNavIndex.value = index;
               },
             ),
-          ); // Fin du Scaffold
-        }, // Fin du builder
-      ), // Fin du ValueListenableBuilder
-    ); // Fin du PopScope
+          );
+        },
+      ),
+    );
   }
 
   Widget _buildDashboardContent() {
